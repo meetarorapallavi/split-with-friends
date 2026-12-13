@@ -17,3 +17,7 @@ The app is ready when all of these pass. Amounts are whole rupees.
 7. **Bad input is refused.** When I try to save an expense with no description, with 0, or with paise like 10.50, I should see a clear message each time and nothing is saved.
 
 8. **Nothing is lost.** When I refresh the page, I should still see the trip, its expenses and balances exactly as before.
+
+9. **The link works on another phone.** When a friend opens the trip link on a different phone, I should see "Who are you?" with the friends listed; after they pick Ravi, I should see the same trip, the same ₹4,600 total, and "You owe ₹183". When Ravi adds an expense, I should see it on the first phone after a refresh.
+
+10. **A made-up link is refused.** When I open a link with a wrong code, I should see "We couldn't find this trip" and no one's data.

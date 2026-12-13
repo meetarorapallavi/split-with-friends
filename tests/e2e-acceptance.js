@@ -25,16 +25,22 @@ let shotNo = 0;
   page.on('dialog', (d) => d.accept()); // the app's "are you sure?" boxes
   const money = (n) => '₹' + n.toLocaleString('en-IN');
   const body = async () => (await page.locator('#app').innerText()).replace(/\s+/g, ' ');
-  const shot = async (name) => {
+  const shot = async (name, pg) => {
     shotNo++;
     const f = tag + '-' + String(shotNo).padStart(2, '0') + '-' + name + '.png';
-    await page.screenshot({ path: path.join(shotsDir, f), fullPage: true });
+    await (pg || page).screenshot({ path: path.join(shotsDir, f), fullPage: true });
     return f;
   };
+  // Saving is online now, so give the screen up to 10 seconds to show what we expect.
   const expectText = async (needles) => {
-    const t = await body();
-    const missing = needles.filter((x) => !t.includes(x));
-    if (missing.length) throw new Error('Did not see: ' + missing.join(' | ') + '   (page said: ' + t.slice(0, 300) + ')');
+    let t = '', missing = needles;
+    for (let i = 0; i < 40; i++) {
+      t = await body();
+      missing = needles.filter((x) => !t.includes(x));
+      if (!missing.length) return;
+      await page.waitForTimeout(250);
+    }
+    throw new Error('Did not see: ' + missing.join(' | ') + '   (page said: ' + t.slice(0, 300) + ')');
   };
   const check = async (id, title, fn) => {
     let status = 'PASS', detail = '', file = '';
@@ -61,6 +67,8 @@ let shotNo = 0;
     }
     await page.getByRole('button', { name: 'Create trip' }).click();
     await expectText(['Goa', '3 friends', '₹0']);
+    await page.waitForURL(/#\/trip\/[0-9a-f]{64}$/);
+    console.log('TRIP_CODE=' + page.url().split('/trip/')[1]);
   });
 
   await check(2, 'Empty trip', async () => {
@@ -105,6 +113,7 @@ let shotNo = 0;
     if (/₹/.test(get('Meera'))) throw new Error('Meera shows an amount: ' + get('Meera'));
     await shot('check5-before-save');
     await page.getByRole('button', { name: /Save ₹900 expense/ }).click();
+    await expectText(['Taxi']);
     const tile = (await page.locator('.tile', { hasText: 'Meera' }).innerText()).replace(/\s+/g, ' ');
     if (!tile.includes('-₹1,200')) throw new Error('Meera tile says: ' + tile + ' (expected -₹1,200, unchanged)');
     return 'Asha ₹450, Ravi ₹450, Meera nothing; Meera still -₹1,200';
@@ -120,6 +129,7 @@ let shotNo = 0;
     if (!label.includes('about ₹33')) throw new Error('Label says: "' + label + '"');
     await page.getByRole('button', { name: /^Asha/ }).click();
     await page.getByRole('button', { name: /Save ₹100 expense/ }).click();
+    await expectText(['Snacks']);
     return 'shares ' + amounts.join(' + ') + ' = ' + total + '; label "' + label + '"';
   });
 
@@ -154,11 +164,51 @@ let shotNo = 0;
     return 'identical after refresh, total ₹4,600';
   });
 
-  // Clean up: delete the test trip through the app, like a user would.
+  const tripUrl = page.url();
+  await check(9, 'The link works on another phone', async () => {
+    const ctx2 = await browser.newContext({ viewport: { width: 390, height: 844 } }); // a second, separate phone
+    const p2 = await ctx2.newPage();
+    p2.on('dialog', (d) => d.accept());
+    await p2.goto(tripUrl);
+    await p2.waitForSelector('text=Who are you?');
+    const names = await p2.locator('[data-action="pick-me"]').allInnerTexts();
+    const listed = names.map((x) => x.trim().split('\n').pop().trim());
+    if (listed.join() !== 'Asha,Ravi,Meera') throw new Error('Friends listed: ' + listed.join(', '));
+    await shot('check9-who-are-you', p2);
+    await p2.locator('[data-action="pick-me"]', { hasText: 'Ravi' }).click();
+    await p2.waitForSelector('text=Total trip spent');
+    const t2 = (await p2.locator('#app').innerText()).replace(/\s+/g, ' ');
+    for (const needle of ['₹4,600', 'You owe ₹183', 'Hotel', 'Snacks']) if (!t2.includes(needle)) throw new Error('Second phone did not show: ' + needle);
+    // Ravi adds an expense on the second phone ...
+    await p2.getByRole('button', { name: /Add expense/ }).click();
+    await p2.locator('[data-field="what"]').click(); await p2.locator('[data-field="what"]').pressSequentially('Chai', { delay: 60 });
+    await p2.locator('[data-field="amount"]').click(); await p2.locator('[data-field="amount"]').pressSequentially('60', { delay: 60 });
+    await p2.getByRole('button', { name: /Save ₹60 expense/ }).click();
+    await p2.waitForSelector('text=Chai');
+    await shot('check9-second-phone', p2);
+    // ... and the first phone sees it
+    await page.reload();
+    await page.waitForSelector('text=Total trip spent');
+    await expectText(['Chai', '₹4,660']);
+    await ctx2.close();
+    return 'second phone saw the same trip; its new expense appeared on the first phone (total ₹4,660)';
+  });
+
+  await check(10, 'A made-up link is refused', async () => {
+    await page.goto(URL + '#/trip/' + '0'.repeat(64));
+    await page.waitForSelector("text=couldn't find this trip");
+    await expectText(["We couldn't find this trip"]);
+    if ((await body()).includes('Goa')) throw new Error('Showed a trip for a made-up code');
+    await page.goto(tripUrl); // go back to the real trip for cleanup
+    await page.waitForSelector('text=Total trip spent');
+  });
+
+  // Clean up: remove the trip from this test phone through the app, like a user would.
+  // (The test trip itself is deleted from the online database afterwards, by the person running the test.)
   let cleanup = 'ok';
   try {
     await page.getByRole('button', { name: 'Trip settings' }).click();
-    await page.getByRole('button', { name: 'Delete this trip' }).click();
+    await page.getByRole('button', { name: 'Remove from this phone' }).click();
     await page.waitForSelector('text=Create a trip');
     await expectText(['Create a trip']);
     await shot('cleanup-trip-deleted');
@@ -169,11 +219,11 @@ let shotNo = 0;
 
   const pass = results.filter((r) => r.status === 'PASS').length;
   const md = ['# Acceptance test results: ' + tag, '',
-    'App: http://localhost:8000. Browser: Microsoft Edge (visible window, phone-sized 390×844, fresh storage), driven by real clicks and typing.',
+    'App: ' + URL + ' (saving to the online database). Browser: Microsoft Edge (visible window, phone-sized 390×844, fresh storage), driven by real clicks and typing.',
     '', '**' + pass + ' of ' + results.length + ' passed.**', '',
     '| # | Check | Result | Notes | Screenshot |', '|---|---|---|---|---|']
     .concat(results.map((r) => '| ' + r.id + ' | ' + r.title + ' | ' + r.status + ' | ' + (r.detail || '').replace(/\|/g, '/') + ' | screenshots/' + r.file + ' |'))
-    .concat(['', 'Cleanup (test trip deleted through the app): ' + cleanup, '']).join('\n');
+    .concat(['', 'Cleanup (trip removed from the test phone through the app): ' + cleanup, '']).join('\n');
   fs.writeFileSync(resultsFile, md);
   console.log('Saved ' + resultsFile);
   process.exit(pass === results.length && cleanup === 'ok' ? 0 : 1);

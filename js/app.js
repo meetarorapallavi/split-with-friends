@@ -1,11 +1,13 @@
-// The screens. Uses Logic (maths) and Store (saving).
+// The screens. Uses Logic (maths) and Store (saving online).
 (function () {
   'use strict';
 
   var app = document.getElementById('app');
-  var data = Store.load();
+  var cache = {};        // trips already loaded, by code
   var draft = null;      // what is being typed on the create-trip / add-expense screen
   var toastTimer = null;
+  var busy = false;      // true while a save is in flight (stops double taps)
+  var renderToken = 0;   // lets us ignore answers from screens we already left
 
   // ---------- small helpers ----------
   function esc(s) {
@@ -23,10 +25,6 @@
     return new Date(iso).toLocaleDateString('en-IN', { day: 'numeric', month: 'short' });
   }
   function plural(n, one, many) { return n + ' ' + (n === 1 ? one : many); }
-  function persist() {
-    if (!Store.save(data)) toast("Couldn't save. Your browser may be blocking storage.");
-  }
-  function getTrip(id) { return data.trips[id]; }
   function friend(trip, id) {
     return trip.friends.filter(function (f) { return f.id === id; })[0];
   }
@@ -79,7 +77,7 @@
     el.textContent = text;
     document.body.appendChild(el);
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(function () { el.remove(); }, 3500);
+    toastTimer = setTimeout(function () { el.remove(); }, 4500);
   }
   function openSheet(html) {
     closeSheet();
@@ -96,6 +94,18 @@
     if (el) el.remove();
   }
 
+  // Run one online action. Stops double taps; on failure tells the user and lets them retry.
+  function act(btn, promise, ok, fail) {
+    if (busy) return;
+    busy = true;
+    if (btn) btn.disabled = true;
+    promise.then(ok).then(function () { busy = false; }, function (err) {
+      busy = false;
+      if (btn) btn.disabled = false;
+      if (fail) fail(err); else toast(err.message);
+    });
+  }
+
   // ---------- routing ----------
   function go(hash) {
     if (location.hash === hash) render(); else location.hash = hash;
@@ -107,23 +117,53 @@
     if (parts[0] === 'trips') return { name: 'trips' };
     return { name: 'start' };
   }
+  function tripUrl(code) { return location.href.split('#')[0] + '#/trip/' + code; }
 
   function render() {
     closeSheet();
     var r = parseRoute();
+    var token = ++renderToken;
     window.scrollTo(0, 0);
     if (r.name === 'start') {
-      if (!data.order.length) return go('#/new');
-      if (data.order.length === 1) return go('#/trip/' + data.order[0]);
+      var mine = Store.list();
+      if (!mine.length) return go('#/new');
+      if (mine.length === 1) return go('#/trip/' + mine[0].code);
       return go('#/trips');
     }
     if (r.name === 'new') return showCreate();
     if (r.name === 'trips') return showTrips();
-    var trip = getTrip(r.id);
-    if (!trip) return showNotFound();
-    if (r.name === 'add') return showAdd(trip);
-    if (r.name === 'settle') return showSettle(trip);
+    showLoading();
+    Store.loadTrip(r.id).then(function (trip) {
+      if (token !== renderToken) return;
+      if (!trip) return showNotFound();
+      prepare(trip);
+      showTripRoute(trip, r.name);
+    }, function (err) {
+      if (token !== renderToken) return;
+      showLoadError(err);
+    });
+  }
+
+  // Remember the trip on this phone and work out which friend "I" am.
+  function prepare(trip) {
+    Store.remember(trip.id, trip.name);
+    var me = Store.getMe(trip.id);
+    trip.meId = me && friend(trip, me) ? me : null;
+    cache[trip.id] = trip;
+  }
+  function showTripRoute(trip, name) {
+    if (!trip.meId) return showWho(trip);
+    if (name === 'add') return showAdd(trip);
+    if (name === 'settle') return showSettle(trip);
     return showHome(trip);
+  }
+  // Fetch the latest and redraw the screen the person is on.
+  function reload(code) {
+    return Store.loadTrip(code).then(function (trip) {
+      if (!trip) return showNotFound();
+      prepare(trip);
+      showTripRoute(trip, parseRoute().name);
+    });
   }
 
   // ---------- screens ----------
@@ -134,32 +174,51 @@
       '<h1 class="t-head-md truncate">' + esc(title) + '</h1></div></div></header>';
   }
 
+  function showLoading() {
+    app.innerHTML = '<main class="main"><div class="empty" role="status" style="padding-top:30vh">' +
+      '<div class="big">⏳</div><p class="muted">Loading your trip…</p></div></main>';
+  }
+  function showLoadError(err) {
+    app.innerHTML = topbarPlain('', 'Couldn\'t load the trip', 'Split with friends') +
+      '<main class="main"><div class="card"><div class="empty"><div class="big">📡</div>' +
+      '<h2 class="t-title-lg">' + esc(err.message) + '</h2></div></div></main>' +
+      '<div class="dock"><button class="btn-primary t-label-lg" data-action="retry">Try again</button></div>';
+  }
   function showNotFound() {
     app.innerHTML = topbarPlain('', 'Trip not found', 'Split with friends') +
       '<main class="main"><div class="card"><div class="empty">' +
       '<div class="big">🔍</div><h2 class="t-title-lg">We couldn\'t find this trip</h2>' +
-      '<p class="muted">In this first version, trips are saved only on the phone or computer that created them. ' +
-      'Opening the link somewhere else won\'t work yet.</p></div></div></main>' +
+      '<p class="muted">The link may be incomplete. Ask your friend to share the full trip link again.</p></div></div></main>' +
       '<div class="dock"><button class="btn-primary t-label-lg" data-action="go" data-href="#/">Go to my trips</button></div>';
   }
 
   function showTrips() {
-    var items = data.order.map(function (id) {
-      var t = data.trips[id];
-      return '<li><button class="row" data-action="go" data-href="#/trip/' + id + '">' +
-        '<div class="icon-box">🧳</div><div class="row-main"><span class="t-title-md truncate">' + esc(t.name) + '</span>' +
-        '<span class="muted">' + plural(t.friends.length, 'friend', 'friends') + '</span></div>' +
-        '<div class="row-end"><span class="t-title-md num">' + rupees(Logic.totalSpent(t)) + '</span></div></button></li>';
+    var items = Store.list().map(function (t) {
+      return '<li><button class="row" data-action="go" data-href="#/trip/' + t.code + '">' +
+        '<div class="icon-box">🧳</div><div class="row-main"><span class="t-title-md truncate">' + esc(t.name || 'Trip') + '</span>' +
+        '<span class="muted">Tap to open</span></div></button></li>';
     }).join('');
     app.innerHTML = topbarPlain('', 'My trips', 'Split with friends') +
       '<main class="main"><section class="section"><ul class="list">' + items + '</ul></section></main>' +
       '<div class="dock"><button class="btn-primary t-label-lg" data-action="go" data-href="#/new">' + icon('addCircle') + 'Create a trip</button></div>';
   }
 
+  // --- Who are you? (shown the first time a link is opened on a phone) ---
+  function showWho(trip) {
+    var rows = trip.friends.map(function (f) {
+      return '<li><button class="row row-short" data-action="pick-me" data-id="' + f.id + '">' + avatar(trip, f.id) +
+        '<span class="row-main t-title-md truncate">' + esc(f.name) + '</span></button></li>';
+    }).join('');
+    app.innerHTML = topbarPlain('', 'Who are you?', trip.name) +
+      '<main class="main"><p class="muted">Pick your name so we can show your balance. This is only remembered on this phone.</p>' +
+      '<ul class="list">' + rows + '</ul></main>' +
+      '<div class="dock"><button class="btn-secondary t-label-lg" style="width:100%" data-action="add-me">' + icon('personAdd', 20) + 'I\'m not on the list</button></div>';
+  }
+
   // --- Create a trip ---
   function showCreate() {
     if (!draft || draft.kind !== 'trip') draft = { kind: 'trip', name: '', me: '', friends: [] };
-    var back = data.order.length ? '#/' : '';
+    var back = Store.list().length ? '#/' : '';
     app.innerHTML = topbarPlain(back, 'Create a trip', 'Split with friends') +
       '<main class="main">' +
       '<section class="card">' +
@@ -174,6 +233,7 @@
       '<div class="add-row"><input class="input" id="friendInput" data-field="friend" maxlength="30" placeholder="Friend\'s name" autocomplete="off">' +
       '<button class="btn-secondary t-label-lg" data-action="draft-add-friend">' + icon('personAdd', 20) + 'Add</button></div>' +
       '<ul class="list" id="friendList"></ul></section>' +
+      '<p class="hint">Heads up: anyone who has the trip link can see and change this trip. Only share it with people you trust.</p>' +
       '</main>' +
       '<div class="dock"><div class="msg" id="err" role="alert"></div>' +
       '<button class="btn-primary t-label-lg" data-action="create-trip">' + icon('checkCircle') + 'Create trip</button></div>';
@@ -200,6 +260,7 @@
     var name = input.value.trim().replace(/\s+/g, ' ');
     var err = document.getElementById('err');
     if (!name) { err.textContent = "Type your friend's name first."; input.focus(); return; }
+    if (draft.friends.length >= 19) { err.textContent = 'A trip can have at most 20 people.'; return; }
     if (nameTaken(draft.friends.concat([draft.me]), name)) { err.textContent = name + ' is already in the trip.'; return; }
     err.textContent = '';
     draft.friends.push(name);
@@ -207,7 +268,7 @@
     input.focus();
     drawDraftFriends();
   }
-  function createTrip() {
+  function createTrip(btn) {
     var err = document.getElementById('err');
     var name = draft.name.trim(), me = draft.me.trim().replace(/\s+/g, ' ');
     // anything typed in the friend box but not yet added
@@ -217,16 +278,19 @@
     if (!me) { err.textContent = 'Type your name.'; return; }
     if (nameTaken(draft.friends, me)) { err.textContent = 'Your name is also in the friends list. Please use different names.'; return; }
     if (!draft.friends.length) { err.textContent = 'Add at least one friend to split with.'; return; }
-    var people = [me].concat(draft.friends).map(function (n) { return { id: Store.newId(), name: n }; });
-    var trip = {
-      id: Store.newId(), name: name, meId: people[0].id, createdAt: new Date().toISOString(),
-      friends: people, expenses: [], payments: []
-    };
-    data.trips[trip.id] = trip;
-    data.order.push(trip.id);
-    persist();
-    draft = null;
-    go('#/trip/' + trip.id);
+    err.textContent = '';
+    btn.lastChild.textContent = 'Creating…';
+    act(btn, Store.createTrip(name, [me].concat(draft.friends)), function (code) {
+      return Store.loadTrip(code).then(function (trip) {
+        Store.remember(code, trip.name);
+        Store.setMe(code, trip.friends[0].id); // the organiser is always listed first
+        draft = null;
+        go('#/trip/' + code);
+      });
+    }, function (e) {
+      btn.lastChild.textContent = 'Create trip';
+      err.textContent = e.message;
+    });
   }
 
   // --- Trip home ---
@@ -345,7 +409,7 @@
 
     document.getElementById('saveLabel').textContent = amt.ok ? 'Save ' + rupees(amt.value) + ' expense' : 'Save expense';
   }
-  function saveExpense(trip) {
+  function saveExpense(trip, btn) {
     var err = document.getElementById('err');
     var what = draft.what.trim().replace(/\s+/g, ' ');
     var amt = Logic.checkAmount(draft.amount);
@@ -353,14 +417,18 @@
     if (!what) { err.textContent = 'Say what it was for.'; return; }
     if (!amt.ok) { err.textContent = amt.error; return; }
     if (!ids.length) { err.textContent = 'Pick at least one person to split between.'; return; }
-    trip.expenses.push({
-      id: Store.newId(), what: what, amount: amt.value, paidBy: draft.paidBy,
-      splitBetween: ids, date: new Date().toISOString()
+    err.textContent = '';
+    var labelEl = document.getElementById('saveLabel');
+    var oldLabel = labelEl.textContent;
+    labelEl.textContent = 'Saving…';
+    act(btn, Store.addExpense(trip.id, { what: what, amount: amt.value, paidBy: draft.paidBy, split: ids }), function () {
+      draft = null;
+      go('#/trip/' + trip.id);
+      toast('Expense added');
+    }, function (e) {
+      labelEl.textContent = oldLabel;
+      err.textContent = e.message;
     });
-    persist();
-    draft = null;
-    go('#/trip/' + trip.id);
-    toast('Expense added');
   }
 
   // --- Settle up ---
@@ -400,10 +468,12 @@
   // ---------- sheets ----------
   function openMenu(trip) {
     openSheet('<h2 class="t-title-lg">' + esc(trip.name) + '</h2>' +
-      '<button class="btn-secondary t-label-lg" style="width:100%" data-action="copy-link">Copy trip link</button>' +
+      '<button class="btn-primary t-label-lg" data-action="share-link">Share trip link</button>' +
+      '<p class="hint">Anyone with this link can see and change this trip. Only share it with people you trust.</p>' +
+      '<button class="btn-secondary t-label-lg" style="width:100%" data-action="switch-me">Not ' + esc(friend(trip, trip.meId).name) + '? Switch who I am</button>' +
       '<button class="btn-secondary t-label-lg" style="width:100%" data-action="go" data-href="#/trips">All my trips</button>' +
       '<button class="btn-secondary t-label-lg" style="width:100%" data-action="go" data-href="#/new">Create another trip</button>' +
-      '<button class="btn-danger t-label-lg" data-action="delete-trip">Delete this trip</button>' +
+      '<button class="btn-danger t-label-lg" data-action="forget-trip">Remove from this phone</button>' +
       '<button class="btn-text t-label-lg" data-action="close-sheet">Close</button>');
   }
   function openAddFriend() {
@@ -421,7 +491,7 @@
     var text = b > 0 ? 'is owed ' + rupees(b) : b < 0 ? 'owes ' + rupees(b) : 'is all settled';
     openSheet('<div class="pay-people">' + avatar(trip, id) + '<div><h2 class="t-title-lg">' + esc(label(trip, id)) + '</h2>' +
       '<p class="muted">' + text + '</p></div></div>' +
-      (id === trip.meId ? '<p class="muted">This is you, the trip organiser.</p>' :
+      (id === trip.meId ? '<p class="muted">This is you.</p>' :
         used ? '<p class="muted">Can\'t be removed because they are part of an expense. Delete those expenses first.</p>' :
           '<button class="btn-danger t-label-lg" data-action="remove-friend" data-id="' + id + '">Remove ' + esc(f.name) + '</button>') +
       '<button class="btn-text t-label-lg" data-action="close-sheet">Close</button>');
@@ -441,62 +511,80 @@
   }
 
   // ---------- clicks ----------
-  function currentTrip() { return getTrip(parseRoute().id); }
+  function currentTrip() { return cache[parseRoute().id]; }
+  function sheetError(e) { var el = document.getElementById('sheetErr'); if (el) el.textContent = e.message; else toast(e.message); }
 
   document.addEventListener('click', function (ev) {
     var el = ev.target.closest('[data-action]');
     if (!el || el.type === 'checkbox') return;
     var a = el.dataset.action, trip = currentTrip();
     if (a === 'go') return go(el.dataset.href);
+    if (a === 'retry') return render();
     if (a === 'close-sheet') return closeSheet();
     if (a === 'draft-add-friend') return draftAddFriend();
     if (a === 'draft-remove-friend') { draft.friends.splice(Number(el.dataset.i), 1); return drawDraftFriends(); }
-    if (a === 'create-trip') return createTrip();
+    if (a === 'create-trip') return createTrip(el);
+    if (a === 'pick-me') { Store.setMe(trip.id, el.dataset.id); return reload(trip.id); }
+    if (a === 'add-me') return openAddFriend();
     if (a === 'menu') return openMenu(trip);
     if (a === 'open-add-friend') return openAddFriend();
     if (a === 'friend') return openFriend(trip, el.dataset.id);
     if (a === 'expense') return openExpense(trip, el.dataset.id);
-    if (a === 'copy-link') {
-      var done = function () { closeSheet(); toast('Link copied. In this first version it only works on this device.'); };
-      if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(location.href).then(done, done); else done();
+    if (a === 'switch-me') { Store.setMe(trip.id, null); closeSheet(); return reload(trip.id); }
+    if (a === 'share-link') {
+      var url = tripUrl(trip.id);
+      var copied = function () {
+        closeSheet();
+        toast('Link copied. Anyone with it can see and change this trip, so only share it with people you trust.');
+      };
+      var copy = function () {
+        if (navigator.clipboard && navigator.clipboard.writeText) navigator.clipboard.writeText(url).then(copied, copied); else copied();
+      };
+      if (navigator.share) {
+        navigator.share({ title: trip.name, text: 'Join our trip "' + trip.name + '" on Split with friends', url: url })
+          .then(closeSheet, function (e) { if (!e || e.name !== 'AbortError') copy(); });
+      } else copy();
       return;
     }
     if (a === 'save-friend') {
-      var input = document.getElementById('newFriend'), err = document.getElementById('sheetErr');
+      var input = document.getElementById('newFriend');
       var name = input.value.trim().replace(/\s+/g, ' ');
-      if (!name) { err.textContent = "Type your friend's name first."; return; }
-      if (nameTaken(trip.friends.map(function (f) { return f.name; }), name)) { err.textContent = name + ' is already in the trip.'; return; }
-      trip.friends.push({ id: Store.newId(), name: name });
-      persist(); closeSheet(); showHome(trip); return toast(name + ' added');
+      if (!name) { document.getElementById('sheetErr').textContent = "Type your friend's name first."; return; }
+      var wasWho = !trip.meId;
+      return act(el, Store.addFriend(trip.id, name), function (newId) {
+        if (wasWho) Store.setMe(trip.id, newId); // "I'm not on the list": the new person is me
+        closeSheet();
+        return reload(trip.id).then(function () { toast(wasWho ? 'Welcome, ' + name : name + ' added'); });
+      }, sheetError);
     }
     if (a === 'remove-friend') {
-      trip.friends = trip.friends.filter(function (f) { return f.id !== el.dataset.id; });
-      persist(); closeSheet(); return showHome(trip);
+      return act(el, Store.removeFriend(trip.id, el.dataset.id), function () {
+        closeSheet(); return reload(trip.id);
+      }, sheetError);
     }
     if (a === 'delete-expense') {
-      if (!confirm('Delete this expense? Balances will update.')) return;
-      trip.expenses = trip.expenses.filter(function (x) { return x.id !== el.dataset.id; });
-      persist(); closeSheet(); return showHome(trip);
+      if (!confirm('Delete this expense? Balances will update for everyone.')) return;
+      return act(el, Store.deleteExpense(trip.id, el.dataset.id), function () {
+        closeSheet(); return reload(trip.id);
+      }, sheetError);
     }
-    if (a === 'delete-trip') {
-      if (!confirm('Delete "' + trip.name + '" and all its expenses? This cannot be undone.')) return;
-      delete data.trips[trip.id];
-      data.order = data.order.filter(function (id) { return id !== trip.id; });
-      persist(); closeSheet(); return go('#/');
+    if (a === 'forget-trip') {
+      if (!confirm('Remove "' + trip.name + '" from this phone? The trip stays online, and you can get back in with its link.')) return;
+      Store.forget(trip.id);
+      delete cache[trip.id];
+      closeSheet();
+      return go('#/');
     }
     if (a === 'cancel-expense') { draft = null; return go('#/trip/' + trip.id); }
     if (a === 'set-payer') { draft.paidBy = el.dataset.id; return drawExpenseParts(trip); }
-    if (a === 'save-expense') return saveExpense(trip);
+    if (a === 'save-expense') return saveExpense(trip, el);
     if (a === 'pay') {
       var p = JSON.parse(app.dataset.settle)[Number(el.dataset.i)];
       if (!confirm('Record that ' + label(trip, p.from) + ' paid ' + label(trip, p.to) + ' ' + rupees(p.amount) + '?')) return;
-      trip.payments = trip.payments || [];
-      trip.payments.push({ id: Store.newId(), from: p.from, to: p.to, amount: p.amount, date: new Date().toISOString() });
-      persist(); return showSettle(trip);
+      return act(el, Store.addPayment(trip.id, p.from, p.to, p.amount), function () { return reload(trip.id); });
     }
     if (a === 'undo-pay') {
-      trip.payments = trip.payments.filter(function (x) { return x.id !== el.dataset.id; });
-      persist(); return showSettle(trip);
+      return act(el, Store.deletePayment(trip.id, el.dataset.id), function () { return reload(trip.id); });
     }
   });
 
@@ -531,6 +619,24 @@
     if (ev.target.id === 'friendInput') { ev.preventDefault(); draftAddFriend(); }
     if (ev.target.id === 'newFriend') { ev.preventDefault(); document.querySelector('[data-action="save-friend"]').click(); }
   });
+
+  // Keep the screen fresh when friends add things: check every 15 seconds,
+  // and as soon as the person comes back to this tab. Only on the home and settle screens,
+  // and never while they are typing in a form or have a pop-up open.
+  function refreshQuietly() {
+    if (document.hidden || busy || document.getElementById('sheet')) return;
+    var r = parseRoute();
+    if (r.name !== 'home' && r.name !== 'settle') return;
+    var old = cache[r.id];
+    if (!old || !old.meId) return;
+    Store.loadTrip(r.id).then(function (fresh) {
+      if (!fresh || document.getElementById('sheet') || busy) return;
+      prepare(fresh);
+      if (JSON.stringify(fresh) !== JSON.stringify(old)) showTripRoute(fresh, parseRoute().name);
+    }, function () { /* offline: stay quiet, keep what is on screen */ });
+  }
+  setInterval(refreshQuietly, 15000);
+  document.addEventListener('visibilitychange', refreshQuietly);
 
   window.addEventListener('hashchange', render);
   render();
