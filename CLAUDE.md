@@ -9,6 +9,7 @@ I'm a product manager learning to build small web apps with AI. I'm not a develo
 
 # Project: Split with friends
 A phone-friendly web app for splitting expenses on a group trip. Someone creates a trip and shares the link; anyone with it adds friends and expenses, and the app shows balances and who pays whom. No login.
+Live app: https://split-with-friends-gamma.vercel.app (Vercel republishes it by itself whenever main on GitHub changes).
 
 ## Folders
 - index.html: the front door; the page people open (stays at the top)
